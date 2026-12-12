@@ -64,6 +64,7 @@
     <string name="debug_test_dashboard_ns125la">NS125LA 小拉 · 800×480</string>
     <string name="debug_test_dashboard_ns150la">NS150LA 大拉 · 448×384</string>
     <string name="debug_test_dashboard_nwg150">NWG150 · 1024×600（含底部避让）</string>
+    <string name="debug_test_dashboard_nwt150">NWT150 · 1024×600（含底部避让）</string>
     <string name="debug_render_scale_title">分辨率倍数（测试使用）</string>
     <string name="debug_render_scale_note">只放大手机里的横屏虚拟屏，发给仪表的视频尺寸不变。默认 2 倍。</string>
     <string name="debug_render_scale_2x">2 倍（默认，800×480 → 1600×960）</string>

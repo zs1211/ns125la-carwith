@@ -12,9 +12,9 @@ import android.graphics.Shader
 import com.ns125la.carwith.R
 
 /**
- * Renders the decorated bottom safe-area band for NWG150 dashboards.
+ * Renders the decorated bottom safe-area band for NWG150 and NWT150 dashboards.
  *
- * The NWG150 firmware overlays a centered white speedometer pill over the middle ~76% of the
+ * Both panels are 1024×600. Firmware overlays a centered white speedometer pill over the middle ~76% of the
  * bottom 16% band, leaving two side pockets (~12% width each). This renderer fills the band
  * with a clean cool-white tone matching the instrument pill and draws a cute panda peeking up
  * in both left and right pockets.

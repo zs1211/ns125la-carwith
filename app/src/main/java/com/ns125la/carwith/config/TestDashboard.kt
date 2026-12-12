@@ -15,7 +15,8 @@ enum class TestDashboard(
 ) {
     NS125LA("ns125la", "NS125LA 小拉", 800, 480, false, "NS125LA"),
     NS150LA("ns150la", "NS150LA 大拉", 448, 384, false, "NS150LA"),
-    NWG150("nwg150", "NWG150", 1024, 600, true, "NWG150");
+    NWG150("nwg150", "NWG150", 1024, 600, true, "NWG150"),
+    NWT150("nwt150", "NWT150", 1024, 600, true, "NWT150");
 
     val resolutionText: String
         get() = "${width}×${height}"

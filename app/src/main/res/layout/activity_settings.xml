@@ -202,7 +202,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="支持高德、百度、腾讯地图（按顺序自动检测）"
+                            android:text="支持高德、百度、腾讯地图，高德车机版排在最后"
                             android:textColor="@color/text_secondary"
                             android:textSize="11sp" />
                     </LinearLayout>

@@ -746,6 +746,7 @@ class MainActivity : AppCompatActivity() {
         if (!prefs.hasVehicleConfig) return "未绑定车机"
         val ssid = prefs.ssid
         return when {
+            ssid.contains("NWT150", ignoreCase = true) -> "NWT150"
             ssid.contains("NWG150", ignoreCase = true) -> "NWG150"
             ssid.contains("150LA", ignoreCase = true) -> "NS150LA"
             ssid.contains("150GX", ignoreCase = true) -> "NS150GX"

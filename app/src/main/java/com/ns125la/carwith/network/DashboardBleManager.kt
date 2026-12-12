@@ -236,6 +236,7 @@ class DashboardBleManager(
                 upper.contains("NS125") ||
                 upper.contains("NS150") ||
                 upper.contains("NWG150") ||
+                upper.contains("NWT150") ||
                 upper.contains("C34M") ||
                 (upper.startsWith("LA-") && upper.length >= 6) ||
                 upper.contains("SUNDIRO")

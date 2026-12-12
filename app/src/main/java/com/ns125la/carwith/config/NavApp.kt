@@ -4,7 +4,7 @@ import android.content.Context
 
 /**
  * Supported navigation apps that can be launched onto the off-screen VirtualDisplay,
- * ordered by default auto-detection priority: Amap -> Baidu -> Tencent.
+ * ordered by default auto-detection priority: Amap -> Baidu -> Tencent -> Amap Auto.
  */
 enum class NavApp(
     val packageName: String,
@@ -25,10 +25,15 @@ enum class NavApp(
         packageName = "com.tencent.map",
         displayName = "腾讯地图",
         fallbackActivity = "com.tencent.map.WelcomeActivity"
+    ),
+    AMAP_AUTO(
+        packageName = "com.autonavi.amapauto",
+        displayName = "高德车机版",
+        fallbackActivity = "com.autonavi.amapauto.MainMapActivity"
     );
 
     companion object {
-        val PRIORITY_ORDER: List<NavApp> = listOf(AMAP, BAIDU, TENCENT)
+        val PRIORITY_ORDER: List<NavApp> = listOf(AMAP, BAIDU, TENCENT, AMAP_AUTO)
 
         fun fromPackage(pkg: String?): NavApp? =
             PRIORITY_ORDER.firstOrNull { it.packageName == pkg }
@@ -47,8 +52,8 @@ enum class NavApp(
         /**
          * Resolves the active navigation app:
          * 1) User's saved choice if still installed.
-         * 2) Otherwise first installed app in priority order: Amap -> Baidu -> Tencent.
-         * 3) Falls back to AMAP if none of the three are installed.
+         * 2) Otherwise first installed app in priority order: Amap -> Baidu -> Tencent -> Amap Auto.
+         * 3) Falls back to AMAP if none of them are installed.
          */
         fun resolveActive(context: Context, preferredPackage: String?): NavApp {
             val preferred = fromPackage(preferredPackage)

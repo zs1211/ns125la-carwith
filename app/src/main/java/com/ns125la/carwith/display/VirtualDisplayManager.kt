@@ -53,7 +53,7 @@ class VirtualDisplayManager(private val context: Context) {
         if (isShizukuReady() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val privId = createPrivilegedDisplayViaShizuku(width, height, dpi, surface)
             if (privId > 0) {
-                applyOrientationLockAsync(privId)
+                applyOrientationLock(privId, width, height)
                 return privId
             }
         }
@@ -86,7 +86,7 @@ class VirtualDisplayManager(private val context: Context) {
         val id = displayId
         onLog?.invoke("已创建普通虚拟屏 id=$id（应用进程，无 NEVER_BLANK）")
         if (id > 0 && isShizukuReady()) {
-            applyOrientationLockAsync(id)
+            applyOrientationLock(id, width, height)
             logActualDisplayFlags(id)
         }
         return id
@@ -102,7 +102,7 @@ class VirtualDisplayManager(private val context: Context) {
             val ok = resizePrivilegedDisplayViaShizuku(width, height, dpi, surface)
             if (ok) {
                 if (isShizukuReady()) {
-                    applyOrientationLockAsync(shizukuDisplayId)
+                    applyOrientationLock(shizukuDisplayId, width, height)
                 }
                 return shizukuDisplayId
             }
@@ -112,7 +112,7 @@ class VirtualDisplayManager(private val context: Context) {
             existing.setSurface(surface)
             existing.resize(width, height, dpi)
             if (isShizukuReady()) {
-                applyOrientationLockAsync(displayId)
+                applyOrientationLock(displayId, width, height)
             }
             return displayId
         }
@@ -783,20 +783,96 @@ class VirtualDisplayManager(private val context: Context) {
         }
     }
 
-    private fun applyOrientationLockAsync(targetDisplayId: Int) {
+    @Volatile
+    private var appliedOrientationKey: String? = null
+
+    /**
+     * Must finish before Amap starts or before a landscape resize is observed.
+     * OVERRIDE_ANY_ORIENTATION_TO_USER only fills the display when
+     * ignoreOrientationRequest is already true. lock 0 keeps the display's
+     * current natural orientation, which is landscape after a wide resize.
+     */
+    private fun applyOrientationLock(targetDisplayId: Int, width: Int, height: Int) {
+        if (targetDisplayId <= 0 || !isShizukuReady()) return
         setDisplayImePolicy(targetDisplayId, 1) // DISPLAY_IME_POLICY_FALLBACK_DISPLAY
-        Thread {
-            val id = targetDisplayId.toString()
-            runShizukuCmd(
-                arrayOf(
-                    "sh",
-                    "-c",
-                    "wm set-ignore-orientation-request -d $id true; " +
-                        "wm fixed-to-user-rotation -d $id enabled; " +
-                        "wm user-rotation -d $id lock 0"
+        val landscape = width > height
+        val key = "$targetDisplayId:${if (landscape) "L" else "P"}"
+        if (appliedOrientationKey == key) return
+        val id = targetDisplayId.toString()
+        val commands = listOf(
+            arrayOf("wm", "set-ignore-orientation-request", "-d", id, "true"),
+            arrayOf("wm", "fixed-to-user-rotation", "-d", id, "enabled"),
+            arrayOf("wm", "user-rotation", "-d", id, "lock", "0")
+        )
+        val failures = mutableListOf<String>()
+        for (cmd in commands) {
+            val result = runShizukuCmdResult(cmd)
+            if (result.exitCode != 0) {
+                failures += "${cmd.drop(1).joinToString(" ")} rc=${result.exitCode} ${compactShellOutput(result.output)}"
+            }
+        }
+        if (failures.isEmpty()) {
+            appliedOrientationKey = key
+            onLog?.invoke("虚拟屏方向策略已生效 id=$id ${if (landscape) "横屏" else "竖屏"}")
+        } else {
+            onLog?.invoke("虚拟屏方向策略失败 id=$id: ${failures.joinToString(" | ")}")
+        }
+        if (landscape) scheduleLandscapeSnapshot(targetDisplayId)
+    }
+
+    private fun scheduleLandscapeSnapshot(targetDisplayId: Int) {
+        Thread({
+            try {
+                Thread.sleep(400)
+                if (!isShizukuReady()) return@Thread
+                val id = targetDisplayId.toString()
+                val windowDump = runShizukuCmdResult(
+                    arrayOf(
+                        "sh", "-c",
+                        "dumpsys window displays | grep -A 40 'mDisplayId=$id' | head -n 50"
+                    )
                 )
-            )
-        }.start()
+                val activityDump = runShizukuCmdResult(
+                    arrayOf(
+                        "sh", "-c",
+                        "dumpsys activity activities | grep -A 25 'com.autonavi.minimap' | head -n 80"
+                    )
+                )
+                onLog?.invoke(buildLandscapeSnapshotLine(targetDisplayId, windowDump, activityDump))
+            } catch (t: Throwable) {
+                onLog?.invoke("横屏窗口快照失败: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }, "LandscapeSnapshot").start()
+    }
+
+    private fun buildLandscapeSnapshotLine(
+        targetDisplayId: Int,
+        windowDump: ShellResult,
+        activityDump: ShellResult
+    ): String {
+        if (windowDump.exitCode < 0 && activityDump.exitCode < 0) {
+            return "横屏窗口快照失败 id=$targetDisplayId " +
+                "window rc=${windowDump.exitCode} ${compactShellOutput(windowDump.output)} " +
+                "activity rc=${activityDump.exitCode} ${compactShellOutput(activityDump.output)}"
+        }
+        val display = sectionAfter(windowDump.output, "mDisplayId=$targetDisplayId")
+        val amap = sectionAround(activityDump.output, "com.autonavi.minimap")
+        val cur = firstMatch(display, """cur=(\d+x\d+)""") ?: firstMatch(display, """init=(\d+x\d+)""") ?: "未知"
+        val rot = firstMatch(display, """mRotation=(\d)""")
+            ?: firstMatch(display, """rotation=(\d)""")
+            ?: "未知"
+        val ignore = firstMatch(display, """[Ii]gnoreOrientationRequest=(true|false)""") ?: "未知"
+        val bounds = firstMatch(amap, """(?:mBounds|bounds)=Rect\(([^)]*)\)""") ?: "未知"
+        val requested = firstMatch(amap, """(?:mRequestedOrientation|requestedOrientation)=(-?\d+|[A-Z0-9_]+)""")
+            ?: "未知"
+        val sizeCompat = firstMatch(amap, """(?:mInSizeCompatMode|inSizeCompatMode)=(true|false)""")
+            ?: if (amap.contains("mSizeCompatBounds=Rect(")) "true" else if (amap.isBlank()) "未知" else "false"
+        val letterbox = firstMatch(
+            amap,
+            """(?:isLetterboxedForFixedOrientationAndAspectRatio|letterboxed)=(true|false)"""
+        ) ?: "未知"
+        val amapState = if (amap.isBlank()) "未找到" else "bounds=$bounds req=$requested sizeCompat=$sizeCompat letterbox=$letterbox"
+        return "横屏窗口快照 id=$targetDisplayId cur=$cur rot=$rot ignore=$ignore amap=$amapState"
     }
 
     private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int) {
@@ -1107,7 +1183,9 @@ class VirtualDisplayManager(private val context: Context) {
         return parsed
     }
 
-    private fun runShizukuCmdWithOutput(cmd: Array<String>): String {
+    private data class ShellResult(val exitCode: Int, val output: String)
+
+    private fun runShizukuCmdResult(cmd: Array<String>): ShellResult {
         return try {
             val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
@@ -1118,11 +1196,41 @@ class VirtualDisplayManager(private val context: Context) {
             val proc = method.invoke(null, cmd, null, null) as Process
             val stdout = proc.inputStream.bufferedReader().use { it.readText() }
             val stderr = proc.errorStream.bufferedReader().use { it.readText() }
-            proc.waitFor()
-            if (stderr.isNotBlank()) "$stdout\n[STDERR]\n$stderr" else stdout
+            val exitCode = proc.waitFor()
+            val output = if (stderr.isNotBlank()) "$stdout\n$stderr" else stdout
+            ShellResult(exitCode, output.trim())
         } catch (t: Throwable) {
-            "Shizuku exec error: ${t.javaClass.simpleName}: ${t.message}"
+            ShellResult(-1, "${t.javaClass.simpleName}: ${t.message}")
         }
+    }
+
+    private fun runShizukuCmdWithOutput(cmd: Array<String>): String {
+        val result = runShizukuCmdResult(cmd)
+        return if (result.exitCode == 0) result.output else "${result.output}\n[exit ${result.exitCode}]"
+    }
+
+    private fun compactShellOutput(raw: String): String {
+        return raw.replace(Regex("\\s+"), " ").trim().take(160).ifBlank { "无输出" }
+    }
+
+    private fun sectionAfter(dump: String, marker: String): String {
+        val start = dump.indexOf(marker)
+        if (start < 0) return ""
+        val end = dump.indexOf("\nDisplay:", start + marker.length).let { found ->
+            if (found < 0) (start + 8000).coerceAtMost(dump.length) else found
+        }
+        return dump.substring(start, end)
+    }
+
+    private fun sectionAround(dump: String, marker: String): String {
+        val start = dump.indexOf(marker)
+        if (start < 0) return ""
+        return dump.substring((start - 400).coerceAtLeast(0), (start + 5000).coerceAtMost(dump.length))
+    }
+
+    private fun firstMatch(text: String, pattern: String): String? {
+        if (text.isEmpty()) return null
+        return Regex(pattern).find(text)?.groupValues?.getOrNull(1)
     }
 
     private fun runShizukuCmd(cmd: Array<String>): Boolean {
@@ -1174,20 +1282,34 @@ class VirtualDisplayManager(private val context: Context) {
      */
     private fun ensureNavAppFillsDisplay(packageName: String) {
         if (!isShizukuReady() || packageName.isBlank()) return
-        val firstApply = synchronized(fullscreenCompatPackages) {
-            fullscreenCompatPackages.add(packageName)
+        val alreadyApplied = synchronized(fullscreenCompatPackages) {
+            packageName in fullscreenCompatPackages
         }
         val changes = listOf("OVERRIDE_ANY_ORIENTATION_TO_USER", "FORCE_RESIZE_APP")
+        val failures = mutableListOf<String>()
         for (change in changes) {
-            val cmd = if (firstApply) {
-                arrayOf("am", "compat", "enable", change, packageName)
-            } else {
+            val cmd = if (alreadyApplied) {
                 arrayOf("am", "compat", "enable", "--no-kill", change, packageName)
+            } else {
+                arrayOf("am", "compat", "enable", change, packageName)
             }
-            runShizukuCmd(cmd)
+            val result = runShizukuCmdResult(cmd)
+            if (result.exitCode != 0) {
+                failures += "$change rc=${result.exitCode} ${compactShellOutput(result.output)}"
+            }
         }
-        if (firstApply) {
-            onLog?.invoke("已允许 $packageName 在横屏虚拟屏铺满")
+        if (failures.isEmpty()) {
+            val firstSuccess = synchronized(fullscreenCompatPackages) {
+                fullscreenCompatPackages.add(packageName)
+            }
+            if (firstSuccess) {
+                onLog?.invoke("已允许 $packageName 在横屏虚拟屏铺满")
+            }
+        } else {
+            synchronized(fullscreenCompatPackages) {
+                fullscreenCompatPackages.remove(packageName)
+            }
+            onLog?.invoke("横屏铺满失败 $packageName: ${failures.joinToString(" | ")}")
         }
     }
 
@@ -1276,6 +1398,7 @@ class VirtualDisplayManager(private val context: Context) {
         shizukuVirtualDevice = null
         shizukuVirtualDeviceToken = null
         shizukuDisplayId = -1
+        appliedOrientationKey = null
         if (vd == null && (idm == null || cb == null) && vdev == null) return
 
         val cleanup: () -> Unit = {

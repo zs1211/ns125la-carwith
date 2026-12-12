@@ -679,8 +679,17 @@ class CastingForegroundService : Service() {
                 }
             },
             onDashboardInfo = { huName, channel ->
+                val encH = minOf(baseLandscapeWidth, baseLandscapeHeight)
+                val insetBefore = resolveDashboardBottomInsetPx(encH)
                 dashboardHuName = huName
                 dashboardChannel = channel
+                val insetAfter = resolveDashboardBottomInsetPx(encH)
+                if (insetBefore != insetAfter && activeTestDashboard() == null) {
+                    serviceScope.launch {
+                        emitLog("识别到车机 ${huName.ifBlank { channel }}，底部避让调整为 ${insetAfter}px")
+                        reconfigureForCurrentSize()
+                    }
+                }
             },
             onPeerConnected = peer@{
                 if (server !== builtServer) return@peer
@@ -898,18 +907,31 @@ class CastingForegroundService : Service() {
     }
 
     private fun resolveDashboardBottomInsetPx(encHeight: Int): Int {
-        val test = activeTestDashboard()
-        val isNwg150 = if (test != null) {
-            test.bottomInset
-        } else {
-            dashboardHuName.contains("NWG150", ignoreCase = true) ||
-                dashboardChannel == "49905" ||
-                appPrefs.ssid.contains("NWG150", ignoreCase = true)
-        }
-        if (!isNwg150) return 0
-        // NWG150 overlays a bottom-center speedometer pill (~16% of 600px = 96px) over the cast view.
+        if (encHeight < 144) return 0
+        if (!needsBottomSpeedometerInset()) return 0
+        // NWG150 and NWT150 share a 1024×600 panel and overlay the same bottom-center
+        // speedometer pill (~16% of 600px = 96px) over the cast view.
         return ((encHeight * NWG150_BOTTOM_INSET_RATIO).toInt() and 1.inv())
             .coerceIn(48, encHeight / 3)
+    }
+
+    private fun needsBottomSpeedometerInset(): Boolean {
+        val test = activeTestDashboard()
+        if (test != null) return test.bottomInset
+        return dashboardHuName.contains("NWG150", ignoreCase = true) ||
+            dashboardHuName.contains("NWT150", ignoreCase = true) ||
+            dashboardChannel == "49905" ||
+            appPrefs.ssid.contains("NWG150", ignoreCase = true) ||
+            appPrefs.ssid.contains("NWT150", ignoreCase = true)
+    }
+
+    private fun bottomInsetModelLabel(): String {
+        activeTestDashboard()?.let { return it.badge }
+        val raw = dashboardHuName.ifBlank { appPrefs.ssid }
+        return when {
+            raw.contains("NWT150", ignoreCase = true) -> "NWT150"
+            else -> "NWG150"
+        }
     }
 
     private fun computeTargetSize(baseW: Int, baseH: Int, portrait: Boolean): Pair<Int, Int> {
@@ -974,7 +996,7 @@ class CastingForegroundService : Service() {
                         height = bottomInset
                     )
                 )
-                emitLog("已启用 NWG150 底部避让与熊猫底栏: bottomInset=${bottomInset}px (有效投屏区 ${encW}x${encH - bottomInset})")
+                emitLog("已启用 ${bottomInsetModelLabel()} 底部避让与熊猫底栏: bottomInset=${bottomInset}px (有效投屏区 ${encW}x${encH - bottomInset})")
             } else {
                 scaler.setEncoderBottomBandBitmap(null)
             }
@@ -1211,6 +1233,7 @@ class CastingForegroundService : Service() {
         activeTestDashboard()?.let { return it.badge }
         val raw = (dashboardHuName.ifBlank { appPrefs.ssid }).uppercase()
         return when {
+            raw.contains("NWT150") -> "NWT150"
             raw.contains("NWG150") -> "NWG150"
             raw.contains("NS150LA") -> "NS150LA"
             raw.contains("NS150GX") -> "NS150GX"

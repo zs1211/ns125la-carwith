@@ -169,7 +169,8 @@ class SettingsActivity : AppCompatActivity() {
             getString(R.string.debug_test_dashboard_follow),
             getString(R.string.debug_test_dashboard_ns125la),
             getString(R.string.debug_test_dashboard_ns150la),
-            getString(R.string.debug_test_dashboard_nwg150)
+            getString(R.string.debug_test_dashboard_nwg150),
+            getString(R.string.debug_test_dashboard_nwt150)
         )
         val current = TestDashboard.fromId(prefs.testDashboardId)
         val checkedIdx = options.indexOf(current).coerceAtLeast(0)
