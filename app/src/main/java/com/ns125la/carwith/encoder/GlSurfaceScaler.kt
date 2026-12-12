@@ -85,7 +85,9 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
      *   under backpressure protection so static scenes (e.g. stopped at a red traffic light where
      *   Amap only updates the countdown at 1fps) continuously flush the hardware encoder and
      *   dashboard VPU decoder's frame-based pipeline instead of stalling for 2-3 seconds.
-     * - During standby clock (standbyActive): low-frequency ~2fps (500ms) to save power.
+     * - During standby clock (standbyActive): redraw the same bitmap at ~10fps (100ms) so the
+     *   dashboard's ~20fps pull does not see a long run of empty frames. The bitmap itself
+     *   is still regenerated every 500ms.
      */
     private val encoderKeepAliveRunnable: Runnable = object : Runnable {
         override fun run() {
@@ -300,16 +302,19 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
                     makePbufferCurrent()
                 }
                 if (encoderEglSurface != EGL14.EGL_NO_SURFACE && (standbyActive || hasFrame)) {
-                    val nowNs = System.nanoTime()
-                    val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
-                    if (drawToEncoderSurface(ptsNs)) {
-                        lastEncoderDrawNs = nowNs
-                        lastEncoderPtsNs = ptsNs
-                    } else {
-                        destroySurface(encoderEglSurface)
-                        encoderEglSurface = EGL14.EGL_NO_SURFACE
+                    val underBackpressure = encoderBackpressureCheck?.invoke() == true
+                    if (!underBackpressure) {
+                        val nowNs = System.nanoTime()
+                        val ptsNs = maxOf(nowNs, lastEncoderPtsNs + 1_000_000L)
+                        if (drawToEncoderSurface(ptsNs)) {
+                            lastEncoderDrawNs = nowNs
+                            lastEncoderPtsNs = ptsNs
+                        } else {
+                            destroySurface(encoderEglSurface)
+                            encoderEglSurface = EGL14.EGL_NO_SURFACE
+                        }
+                        makePbufferCurrent()
                     }
-                    makePbufferCurrent()
                 }
             } finally {
                 runCatching { bitmap?.recycle() }
@@ -856,8 +861,8 @@ class GlSurfaceScaler(initialWidth: Int, initialHeight: Int) {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
         private const val ACTIVE_KEEPALIVE_INTERVAL_MS = 50L
         private const val ACTIVE_KEEPALIVE_IDLE_THRESHOLD_NS = 55_000_000L
-        private const val STANDBY_KEEPALIVE_INTERVAL_MS = 500L
-        private const val STANDBY_KEEPALIVE_IDLE_THRESHOLD_NS = 450_000_000L
+        private const val STANDBY_KEEPALIVE_INTERVAL_MS = 100L
+        private const val STANDBY_KEEPALIVE_IDLE_THRESHOLD_NS = 90_000_000L
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;

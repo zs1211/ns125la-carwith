@@ -48,6 +48,8 @@ class CarbitServer(
     private val frameQueue = LinkedBlockingQueue<EncodedFrame>(MAX_QUEUE_FRAMES)
     private val activeDataSockets = mutableSetOf<Socket>()
     private val pxcWriteLock = Any()
+    private val rvCtrlLock = Any()
+    private var activeRvCtrl: Socket? = null
 
     @Volatile
     private var activePxcOutput: java.io.OutputStream? = null
@@ -85,7 +87,7 @@ class CarbitServer(
     }
 
     fun enqueueH264Frame(nalBytes: ByteArray, timestampMs: Long, isKeyFrame: Boolean) {
-        if (!isStreaming) return
+        if (!isStreaming || !hasDataConsumer()) return
 
         if (awaitingKeyFrame) {
             if (!isKeyFrame) return
@@ -188,6 +190,7 @@ class CarbitServer(
             activeDataSockets.forEach { runCatching { it.close() } }
             activeDataSockets.clear()
         }
+        closeActiveRvCtrl(log = false)
         runCatching { pxcServer?.close() }
         runCatching { rvCtrlServer?.close() }
         runCatching { rvDataServer?.close() }
@@ -440,7 +443,43 @@ class CarbitServer(
             runCatching { onControlPlaneChanged(true) }
         } else if (!alive && left <= 0) {
             controlClients.set(0)
+            closeActiveRvCtrl(log = true)
             runCatching { onControlPlaneChanged(false) }
+        }
+    }
+
+    private fun hasDataConsumer(): Boolean {
+        return synchronized(activeDataSockets) { activeDataSockets.isNotEmpty() }
+    }
+
+    /** Dashboard opens a second RV Ctrl without closing the first. Keep only the latest. */
+    private fun adoptRvCtrl(sock: Socket) {
+        val previous = synchronized(rvCtrlLock) {
+            val old = activeRvCtrl
+            activeRvCtrl = sock
+            old
+        }
+        if (previous != null && previous !== sock) {
+            onLog("关闭上一路 RV Ctrl")
+            runCatching { previous.close() }
+        }
+    }
+
+    private fun releaseRvCtrl(sock: Socket) {
+        synchronized(rvCtrlLock) {
+            if (activeRvCtrl === sock) activeRvCtrl = null
+        }
+    }
+
+    private fun closeActiveRvCtrl(log: Boolean) {
+        val sock = synchronized(rvCtrlLock) {
+            val current = activeRvCtrl
+            activeRvCtrl = null
+            current
+        }
+        if (sock != null) {
+            if (log) onLog("控制通道已断开，关闭残留 RV Ctrl")
+            runCatching { sock.close() }
         }
     }
 
@@ -454,8 +493,8 @@ class CarbitServer(
     private fun handleRvCtrlClient(sock: Socket) {
         onLog("RV Ctrl connected: ${sock.inetAddress.hostAddress}")
         onPeerConnected()
+        adoptRvCtrl(sock)
         try {
-            trackControlClient(alive = true)
             sock.tcpNoDelay = true
             val input = sock.getInputStream()
             val output = sock.getOutputStream()
@@ -510,13 +549,13 @@ class CarbitServer(
                         output.flush()
                     }
                     RvProtocol.REQ_RV_DATA_START -> {
-                        onLog("RV DataStart received -> streaming active (movieMode=$isMovieMode)")
+                        onLog("RV DataStart received -> streaming armed (movieMode=$isMovieMode)")
                         overflowDropCount.set(0)
                         frameQueue.clear()
                         awaitingKeyFrame = true
-                        isStreaming = true
-                        onRequestKeyFrame()
-                        onStreamingChanged(true)
+                        if (hasDataConsumer()) {
+                            onRequestKeyFrame()
+                        }
                         output.write(RvProtocol.buildCtrlPacket(RvProtocol.RLY_RV_DATA_START, req.cmdToken))
                         output.flush()
                     }
@@ -525,7 +564,7 @@ class CarbitServer(
         } catch (e: Exception) {
             onLog("RV Ctrl closed: ${e.message}")
         } finally {
-            trackControlClient(alive = false)
+            releaseRvCtrl(sock)
             runCatching { sock.close() }
         }
     }
@@ -544,6 +583,10 @@ class CarbitServer(
         runCatching { Process.setThreadPriority(-2) }
         synchronized(activeDataSockets) { activeDataSockets.add(sock) }
         val movieMode = isMovieMode
+        val startedNow = !isStreaming
+        isStreaming = true
+        if (startedNow) onStreamingChanged(true)
+        prepareForKeyFrame()
         try {
             sock.tcpNoDelay = true
             sock.keepAlive = true

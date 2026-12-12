@@ -470,6 +470,18 @@ class CastingForegroundService : Service() {
             }
             return
         }
+        // A tap during auto-reconnect used to cancel the only in-flight attempt and then
+        // return because the state was still CONNECTING, leaving nothing driving the link.
+        if (autoReconnecting && connectionState == ConnectionState.CONNECTING) {
+            keepConnectionAlive = true
+            if (autoStartCast) {
+                userPausedCast = false
+                mirrorMode = MirrorMode.CASTING
+                emitLog("自动重连进行中，连上后直接进入投屏")
+            }
+            updateState(ConnectionState.CONNECTING, mirrorMode)
+            return
+        }
         cancelAutoReconnect()
         keepConnectionAlive = true
         bleManager.stopScanning()
@@ -1428,6 +1440,8 @@ class CastingForegroundService : Service() {
             "已连接车机 · 竖屏选点中（仪表屏保）"
         conn == ConnectionState.CONNECTED && mode == MirrorMode.CASTING && isDashboardStreaming ->
             getString(R.string.notify_streaming)
+        conn == ConnectionState.CONNECTED && mode == MirrorMode.CASTING ->
+            "已连接车机 · 等待仪表画面"
         conn == ConnectionState.CONNECTED ->
             "已连接车机（动态屏保待机）· 点开始投屏切高德"
         conn == ConnectionState.ERROR ->

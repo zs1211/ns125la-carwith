@@ -577,7 +577,8 @@ class MainActivity : AppCompatActivity() {
                 titleText = vehicleName
                 subtitleText = when {
                     isCastingNav && svc?.isPortraitMode == true -> "已连接 · 仪表屏保中"
-                    isCastingNav -> "已连接 · 正在投屏"
+                    isCastingNav && svc?.isDashboardStreaming == true -> "已连接 · 正在投屏"
+                    isCastingNav -> "已连接 · 等待仪表画面"
                     else -> "已连接 · 仪表屏保中"
                 }
                 startBreathingLight()
