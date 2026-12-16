@@ -129,6 +129,10 @@ class VirtualDisplayManager(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
             }
+            displayIgnoresActivitySizeRestrictions = false
+            // Android 17 only applies OVERRIDE_ANY_ORIENTATION_TO_USER on the default
+            // large screen. A trusted virtual display has to opt in by itself.
+            prepareVirtualDisplayResizeApi()
             val smClass = Class.forName("android.os.ServiceManager")
             val getService = smClass.getMethod("getService", String::class.java)
             val rawBinder = getService.invoke(null, "display") as? IBinder ?: return -1
@@ -205,6 +209,7 @@ class VirtualDisplayManager(private val context: Context) {
                 }
             }
 
+            var createdWithIgnoreRestrictions = false
             fun invokeCreate(flags: Int, useGroupName: Boolean): Pair<Int, Any> {
                 val cb = newCallback()
                 val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
@@ -225,6 +230,7 @@ class VirtualDisplayManager(private val context: Context) {
                             .invoke(builder, "NS125LA-CastGroup")
                     }
                 }
+                val requestedIgnoreRestrictions = applyIgnoreActivitySizeRestrictions(builder, builderClass, flags)
                 val config = builderClass.getMethod("build").invoke(builder)
 
                 val args = Array<Any?>(createMethod.parameterTypes.size) { idx ->
@@ -238,6 +244,7 @@ class VirtualDisplayManager(private val context: Context) {
                     }
                 }
                 val createdId = (createMethod.invoke(idm, *args) as? Int) ?: -1
+                createdWithIgnoreRestrictions = createdId > 0 && requestedIgnoreRestrictions
                 return createdId to cb
             }
 
@@ -255,6 +262,7 @@ class VirtualDisplayManager(private val context: Context) {
             var chosenCallback: Any? = null
             var chosenVirtualDevice: Any? = null
             var chosenVirtualDeviceToken: IBinder? = null
+            var chosenIgnoresRestrictions = false
             var modeTag = ""
             var unsafeFallback: DisplayAttempt? = null
 
@@ -305,6 +313,7 @@ class VirtualDisplayManager(private val context: Context) {
                                 chosenCallback = vdmResult.callback
                                 chosenVirtualDevice = vdmResult.virtualDevice
                                 chosenVirtualDeviceToken = vdmResult.token
+                                chosenIgnoresRestrictions = vdmResult.ignoresActivitySizeRestrictions
                                 modeTag = "VIRTUAL_DEVICE"
                                 break
                             }
@@ -329,6 +338,7 @@ class VirtualDisplayManager(private val context: Context) {
                     }
                     chosenId = createdId
                     chosenCallback = createdCb
+                    chosenIgnoresRestrictions = createdWithIgnoreRestrictions
                     modeTag = attempt.tag
                     break
                 }
@@ -354,6 +364,7 @@ class VirtualDisplayManager(private val context: Context) {
                 if (fallbackResult != null && fallbackResult.first > 0) {
                     chosenId = fallbackResult.first
                     chosenCallback = fallbackResult.second
+                    chosenIgnoresRestrictions = createdWithIgnoreRestrictions
                     modeTag = unsafeFallback.tag
                     inspectDisplayFlags(chosenId, "$modeTag/fallback")
                 }
@@ -365,8 +376,12 @@ class VirtualDisplayManager(private val context: Context) {
                 shizukuVirtualDevice = chosenVirtualDevice
                 shizukuVirtualDeviceToken = chosenVirtualDeviceToken
                 shizukuDisplayId = chosenId
+                displayIgnoresActivitySizeRestrictions = chosenIgnoresRestrictions
                 Log.i("VirtualDisplay", "Created privileged VirtualDisplay id=$chosenId ($modeTag)")
                 onLog?.invoke("已通过 Shizuku 创建特权虚拟屏 (id=$chosenId, $modeTag)")
+                if (chosenIgnoresRestrictions && virtualDisplayResizeApiEnabled) {
+                    onLog?.invoke("虚拟屏将忽略应用的横竖屏和比例限制")
+                }
             } else {
                 closeVirtualDeviceQuietly(chosenVirtualDevice)
                 onLog?.invoke("Shizuku 特权虚拟屏返回无效 id=$chosenId，将降级为普通虚拟屏")
@@ -384,7 +399,8 @@ class VirtualDisplayManager(private val context: Context) {
         val displayId: Int,
         val callback: Any,
         val virtualDevice: Any,
-        val token: IBinder
+        val token: IBinder,
+        val ignoresActivitySizeRestrictions: Boolean
     )
 
     private fun createDisplayViaVirtualDevice(
@@ -475,6 +491,7 @@ class VirtualDisplayManager(private val context: Context) {
             ).newInstance("NS125LA-CastDisplay", width, height, dpi)
             builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, vdmFlags)
             builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+            val ignoresRestrictions = applyIgnoreActivitySizeRestrictions(builder, builderClass, vdmFlags)
             val config = builderClass.getMethod("build").invoke(builder)
 
             // Android 16 QPR2 / Android 17 moved createVirtualDisplay onto IVirtualDevice;
@@ -532,7 +549,8 @@ class VirtualDisplayManager(private val context: Context) {
                 displayId = createdId,
                 callback = cb,
                 virtualDevice = virtualDevice,
-                token = token
+                token = token,
+                ignoresActivitySizeRestrictions = ignoresRestrictions
             )
         } catch (t: Throwable) {
             val cause = t.cause ?: t
@@ -786,11 +804,85 @@ class VirtualDisplayManager(private val context: Context) {
     @Volatile
     private var appliedOrientationKey: String? = null
 
+    @Volatile
+    private var displayIgnoresActivitySizeRestrictions = false
+
+    private var virtualDisplayResizeApiPrepared = false
+
+    private var virtualDisplayResizeApiEnabled = false
+
+    /**
+     * Android 17 ignores OVERRIDE_ANY_ORIENTATION_TO_USER unless the activity is
+     * on the default display and that display is large. Opting the trusted virtual
+     * display in is what makes a portrait-locked map fill the landscape cast.
+     */
+    private fun prepareVirtualDisplayResizeApi() {
+        if (virtualDisplayResizeApiPrepared || Build.VERSION.SDK_INT < ANDROID_16_SDK || !isShizukuReady()) {
+            return
+        }
+        virtualDisplayResizeApiPrepared = true
+        if (queryVdmForceAppUniversalResizableApi() == true) {
+            virtualDisplayResizeApiEnabled = true
+            return
+        }
+        val cmds = listOf(
+            arrayOf(
+                "device_config", "put", "large_screen_experiences_app_compat",
+                "vdm_force_app_universal_resizable_api", "true"
+            ),
+            arrayOf(
+                "cmd", "device_config", "put", "large_screen_experiences_app_compat",
+                "vdm_force_app_universal_resizable_api", "true"
+            )
+        )
+        val enabled = cmds.any { cmd ->
+            val result = runShizukuCmdResult(cmd)
+            result.exitCode == 0
+        }
+        virtualDisplayResizeApiEnabled = enabled || queryVdmForceAppUniversalResizableApi() == true
+        if (!virtualDisplayResizeApiEnabled) {
+            onLog?.invoke("未能打开虚拟屏忽略横竖屏限制的系统开关，高德横屏可能仍是黑边")
+        }
+    }
+
+    private fun queryVdmForceAppUniversalResizableApi(): Boolean? {
+        return runCatching {
+            val flagsClass = Class.forName("com.android.window.flags.Flags")
+            val method = flagsClass.getMethod("vdmForceAppUniversalResizableApi")
+            method.invoke(null) as? Boolean
+        }.getOrNull()
+    }
+
+    /**
+     * @return true when the builder accepted the request. System server still
+     * ignores it unless the display is trusted and the aconfig flag is on.
+     */
+    private fun applyIgnoreActivitySizeRestrictions(builder: Any, builderClass: Class<*>, flags: Int): Boolean {
+        if (Build.VERSION.SDK_INT < ANDROID_16_SDK) return false
+        if ((flags and VIRTUAL_DISPLAY_FLAG_TRUSTED) == 0) return false
+        val method = builderClass.methods.firstOrNull { candidate ->
+            candidate.name == "setIgnoreActivitySizeRestrictions" &&
+                candidate.parameterTypes.size == 1 &&
+                (candidate.parameterTypes[0] == java.lang.Boolean.TYPE ||
+                    candidate.parameterTypes[0] == java.lang.Boolean::class.java)
+        } ?: return false
+        return try {
+            method.invoke(builder, true)
+            true
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "setIgnoreActivitySizeRestrictions failed", t)
+            false
+        }
+    }
+
     /**
      * Must finish before Amap starts or before a landscape resize is observed.
-     * OVERRIDE_ANY_ORIENTATION_TO_USER only fills the display when
-     * ignoreOrientationRequest is already true. lock 0 keeps the display's
-     * current natural orientation, which is landscape after a wide resize.
+     * On Android 17, OVERRIDE_ANY_ORIENTATION_TO_USER only fills the default
+     * display, and only when that display is large (sw >= 600dp). The cast
+     * display is neither, so landscape fill comes from
+     * VirtualDisplayConfig.setIgnoreActivitySizeRestrictions instead.
+     * lock 0 keeps the display's current natural orientation, which is
+     * landscape after a wide resize.
      */
     private fun applyOrientationLock(targetDisplayId: Int, width: Int, height: Int) {
         if (targetDisplayId <= 0 || !isShizukuReady()) return
@@ -816,6 +908,12 @@ class VirtualDisplayManager(private val context: Context) {
             onLog?.invoke("虚拟屏方向策略已生效 id=$id ${if (landscape) "横屏" else "竖屏"}")
         } else {
             onLog?.invoke("虚拟屏方向策略失败 id=$id: ${failures.joinToString(" | ")}")
+        }
+        if (landscape &&
+            Build.VERSION.SDK_INT >= ANDROID_17_SDK &&
+            !(displayIgnoresActivitySizeRestrictions && virtualDisplayResizeApiEnabled)
+        ) {
+            onLog?.invoke("安卓 17 虚拟屏未忽略应用横竖屏限制，高德可能仍是竖屏黑边")
         }
         if (landscape) scheduleLandscapeSnapshot(targetDisplayId)
     }
@@ -1275,10 +1373,10 @@ class VirtualDisplayManager(private val context: Context) {
     private val fullscreenCompatPackages = mutableSetOf<String>()
 
     /**
-     * Portrait-locked map apps get letterboxed in the center of the landscape
-     * virtual display. These compat overrides make that package follow the
-     * display orientation and fill the screen. The first apply restarts the
-     * process so an already-running map picks it up; later applies do not.
+     * Portrait-locked map apps get letterboxed on the landscape virtual display.
+     * Android 14–16 can still be pushed through with compat overrides. Android 17
+     * only honors OVERRIDE_ANY_ORIENTATION_TO_USER on the default large screen, so
+     * the virtual display itself has to ignore activity size restrictions.
      */
     private fun ensureNavAppFillsDisplay(packageName: String) {
         if (!isShizukuReady() || packageName.isBlank()) return
@@ -1303,8 +1401,19 @@ class VirtualDisplayManager(private val context: Context) {
                 fullscreenCompatPackages.add(packageName)
             }
             if (firstSuccess) {
-                onLog?.invoke("已允许 $packageName 在横屏虚拟屏铺满")
+                onLog?.invoke(
+                    when {
+                        displayIgnoresActivitySizeRestrictions && virtualDisplayResizeApiEnabled ->
+                            "已让虚拟屏忽略 $packageName 的横竖屏限制"
+                        Build.VERSION.SDK_INT >= ANDROID_17_SDK ->
+                            "已下发兼容覆盖，但安卓 17 的虚拟屏不再靠它铺满"
+                        else ->
+                            "已允许 $packageName 在横屏虚拟屏铺满"
+                    }
+                )
             }
+        } else if (displayIgnoresActivitySizeRestrictions && virtualDisplayResizeApiEnabled) {
+            onLog?.invoke("兼容覆盖未生效，横屏铺满改由虚拟屏忽略尺寸限制")
         } else {
             synchronized(fullscreenCompatPackages) {
                 fullscreenCompatPackages.remove(packageName)
@@ -1399,6 +1508,7 @@ class VirtualDisplayManager(private val context: Context) {
         shizukuVirtualDeviceToken = null
         shizukuDisplayId = -1
         appliedOrientationKey = null
+        displayIgnoresActivitySizeRestrictions = false
         if (vd == null && (idm == null || cb == null) && vdev == null) return
 
         val cleanup: () -> Unit = {
@@ -1542,5 +1652,7 @@ class VirtualDisplayManager(private val context: Context) {
         private const val VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
+        private const val ANDROID_16_SDK = 36
+        private const val ANDROID_17_SDK = 37
     }
 }
