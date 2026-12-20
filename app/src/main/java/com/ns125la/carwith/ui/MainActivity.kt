@@ -5,6 +5,7 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -24,6 +25,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,6 +57,8 @@ class MainActivity : AppCompatActivity() {
     private var downX = 0f
     private var downY = 0f
     private var hasCheckedInitialShizuku = false
+    private var activityResumed = false
+    private var focusOverlayCount = 0
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -114,6 +118,7 @@ class MainActivity : AppCompatActivity() {
                 svc.launchAmapOnVirtualDisplay()
                 updatePlaceholderVisibility()
             }
+            updateVirtualDisplayFocusPolicy()
             svc.startBleAutoPreConnect()
         }
 
@@ -141,6 +146,7 @@ class MainActivity : AppCompatActivity() {
                 updatePreviewAspectRatio(w, h)
                 updateOrientationButton(portrait)
                 updatePlaceholderVisibility()
+                updateVirtualDisplayFocusPolicy()
             }
         }
     }
@@ -185,6 +191,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         val svc = castService
         if (svc != null) {
             attachServiceListeners(svc)
@@ -196,6 +203,7 @@ class MainActivity : AppCompatActivity() {
         renderServiceState(svc)
         if (prefs.hasSeenGuide && !hasCheckedInitialShizuku) {
             checkInitialShizukuAuthorization()
+            updateVirtualDisplayFocusPolicy()
             return
         }
         // If user just returned from Settings after granting Shizuku, launch Amap in portrait
@@ -207,6 +215,13 @@ class MainActivity : AppCompatActivity() {
             svc.launchAmapOnVirtualDisplay()
         }
         svc?.startBleAutoPreConnect()
+        updateVirtualDisplayFocusPolicy()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        updateVirtualDisplayFocusPolicy()
+        super.onPause()
     }
 
     private fun setupFloatingShadow() {
@@ -266,6 +281,7 @@ class MainActivity : AppCompatActivity() {
             dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
                 ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         }
+        holdFocusForOverlay(dialog)
 
         val dotColorRes = when (connState) {
             CastingForegroundService.ConnectionState.CONNECTED -> R.color.status_green
@@ -686,6 +702,7 @@ class MainActivity : AppCompatActivity() {
         )
         updateOrientationButton(svc?.isPortraitMode ?: true)
         updatePlaceholderVisibility()
+        updateVirtualDisplayFocusPolicy()
     }
 
     private fun updateOrientationButton(isPortrait: Boolean) {
@@ -719,12 +736,36 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        builder.show()
+        holdFocusForOverlay(builder.show())
     }
 
     private fun updatePlaceholderVisibility() {
         val active = castService?.isVirtualDisplayActive == true
         binding.layoutPreviewPlaceholder.visibility = if (active) View.GONE else View.VISIBLE
+        updateVirtualDisplayFocusPolicy()
+    }
+
+    /**
+     * Display 0 stays top-focused while MainActivity holds a focused window, so
+     * Amap on the virtual display is rejected by InputMethodManager.
+     */
+    private fun updateVirtualDisplayFocusPolicy() {
+        val vdActive = castService?.isVirtualDisplayActive == true
+        val releaseFocus = activityResumed && vdActive && focusOverlayCount == 0
+        if (releaseFocus) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        }
+    }
+
+    private fun holdFocusForOverlay(dialog: Dialog) {
+        focusOverlayCount += 1
+        updateVirtualDisplayFocusPolicy()
+        dialog.setOnDismissListener {
+            focusOverlayCount = (focusOverlayCount - 1).coerceAtLeast(0)
+            updateVirtualDisplayFocusPolicy()
+        }
     }
 
     private fun launchWifiQrScanner() {
@@ -760,16 +801,18 @@ class MainActivity : AppCompatActivity() {
         val parsed = WifiQrParser.parse(raw)
         if (parsed == null) {
             castService?.appendExternalLog("首页扫码未能识别 Wi-Fi 信息，原始内容: $raw")
-            MaterialAlertDialogBuilder(this)
-                .setTitle("未识别到 Wi-Fi 信息")
-                .setMessage("扫描到的内容：\n$raw\n\n未匹配到标准 Wi-Fi / 车机热点格式。")
-                .setPositiveButton("复制内容") { _, _ ->
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("Scanned QR", raw))
-                    Toast.makeText(this, "已复制扫码内容", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("关闭", null)
-                .show()
+            holdFocusForOverlay(
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("未识别到 Wi-Fi 信息")
+                    .setMessage("扫描到的内容：\n$raw\n\n未匹配到标准 Wi-Fi / 车机热点格式。")
+                    .setPositiveButton("复制内容") { _, _ ->
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Scanned QR", raw))
+                        Toast.makeText(this, "已复制扫码内容", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            )
             return
         }
 

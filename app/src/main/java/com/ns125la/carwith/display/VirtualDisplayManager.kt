@@ -886,7 +886,9 @@ class VirtualDisplayManager(private val context: Context) {
      */
     private fun applyOrientationLock(targetDisplayId: Int, width: Int, height: Int) {
         if (targetDisplayId <= 0 || !isShizukuReady()) return
-        setDisplayImePolicy(targetDisplayId, 1) // DISPLAY_IME_POLICY_FALLBACK_DISPLAY
+        // Apply once up front so a just-created display can accept IME, then again
+        // after wm reconfigure in case the first call raced DisplayContent creation.
+        applyFallbackImePolicy(targetDisplayId)
         val landscape = width > height
         val key = "$targetDisplayId:${if (landscape) "L" else "P"}"
         if (appliedOrientationKey == key) return
@@ -903,6 +905,7 @@ class VirtualDisplayManager(private val context: Context) {
                 failures += "${cmd.drop(1).joinToString(" ")} rc=${result.exitCode} ${compactShellOutput(result.output)}"
             }
         }
+        applyFallbackImePolicy(targetDisplayId)
         if (failures.isEmpty()) {
             appliedOrientationKey = key
             onLog?.invoke("虚拟屏方向策略已生效 id=$id ${if (landscape) "横屏" else "竖屏"}")
@@ -973,26 +976,34 @@ class VirtualDisplayManager(private val context: Context) {
         return "横屏窗口快照 id=$targetDisplayId cur=$cur rot=$rot ignore=$ignore amap=$amapState"
     }
 
-    private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int) {
-        try {
+    private fun applyFallbackImePolicy(targetDisplayId: Int) {
+        if (!setDisplayImePolicy(targetDisplayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)) {
+            onLog?.invoke("虚拟屏输入法回退策略未生效 id=$targetDisplayId")
+        }
+    }
+
+    private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
             }
             val smClass = Class.forName("android.os.ServiceManager")
             val getService = smClass.getMethod("getService", String::class.java)
-            val rawBinder = getService.invoke(null, "window") as? IBinder ?: return
+            val rawBinder = getService.invoke(null, "window") as? IBinder ?: return false
             val wrapped = ShizukuBinderWrapper(rawBinder)
             val stubClass = Class.forName("android.view.IWindowManager\$Stub")
             val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
-            val wm = asInterface.invoke(null, wrapped) ?: return
+            val wm = asInterface.invoke(null, wrapped) ?: return false
             val method = wm.javaClass.getMethod(
                 "setDisplayImePolicy",
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType
             )
             method.invoke(wm, targetDisplayId, policy)
+            true
         } catch (t: Throwable) {
             Log.w("VirtualDisplay", "setDisplayImePolicy failed", t)
+            false
         }
     }
 
@@ -1055,7 +1066,13 @@ class VirtualDisplayManager(private val context: Context) {
                     Thread.sleep(45)
                 }
                 cachedSetDisplayIdMethod?.invoke(mapped, id)
-                cachedInjectMethod?.invoke(cachedInputManager, mapped, 0)
+                // WAIT_FOR_FINISH so the virtual display can become top-focused before
+                // Amap handles ACTION_UP and calls showSoftInput.
+                val injectMode = if (isSingleFingerUp) INJECT_WAIT_FOR_FINISH else INJECT_ASYNC
+                val injected = cachedInjectMethod?.invoke(cachedInputManager, mapped, injectMode)
+                if (isSingleFingerUp && injected == false) {
+                    cachedInjectMethod?.invoke(cachedInputManager, mapped, INJECT_ASYNC)
+                }
             } catch (t: Throwable) {
                 Log.w("VirtualDisplay", "Direct injectInputEvent failed", t)
                 directInputUnavailable = true
@@ -1654,5 +1671,8 @@ class VirtualDisplayManager(private val context: Context) {
         private const val VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
         private const val ANDROID_16_SDK = 36
         private const val ANDROID_17_SDK = 37
+        private const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+        private const val INJECT_ASYNC = 0
+        private const val INJECT_WAIT_FOR_FINISH = 2
     }
 }
