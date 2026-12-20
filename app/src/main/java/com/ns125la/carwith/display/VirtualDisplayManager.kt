@@ -477,11 +477,19 @@ class VirtualDisplayManager(private val context: Context) {
             }
 
             val cb = newCallback()
+            // Android 17+ uses DISPLAY_IME_POLICY_LOCAL on the virtual display to bypass
+            // AOSP b/421886264 on Display 0's RemoteInsetsControlTarget. Third-party IME
+            // processes (e.g. SogouIME) resolve the display via DisplayManager.getDisplay(id)
+            // in WindowProviderService; without VIRTUAL_DISPLAY_FLAG_PUBLIC they get null,
+            // fall back to DEFAULT_DISPLAY, and SoftInputWindow.show() fails with a mismatched
+            // window token. Keep OWN_CONTENT_ONLY so the display never mirrors Display 0;
+            // VirtualDevice still keeps its own DisplayGroup > 0 and ALWAYS_UNLOCKED.
             val vdmFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                 VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
-                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP
+                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP or
+                if (usesLocalImeOnVirtualDisplay()) DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC else 0
             val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
             val builder = builderClass.getConstructor(
                 String::class.java,
@@ -977,9 +985,23 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     private fun applyFallbackImePolicy(targetDisplayId: Int) {
-        if (!setDisplayImePolicy(targetDisplayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)) {
-            onLog?.invoke("虚拟屏输入法回退策略未生效 id=$targetDisplayId")
+        // Android 17 (API 37) has an AOSP bug (DisplayContent.setImeInputTarget, b/421886264)
+        // where DISPLAY_IME_POLICY_FALLBACK_DISPLAY resets display 0's RemoteInsetsControlTarget
+        // visibility to false right after startInputUncheckedLocked, immediately aborting the
+        // second and subsequent IME shows. Hosting IME locally on the trusted virtual display
+        // avoids the broken cross-display RemoteInsetsControlTarget path completely.
+        val policy = if (usesLocalImeOnVirtualDisplay()) {
+            DISPLAY_IME_POLICY_LOCAL
+        } else {
+            DISPLAY_IME_POLICY_FALLBACK_DISPLAY
         }
+        if (!setDisplayImePolicy(targetDisplayId, policy)) {
+            onLog?.invoke("虚拟屏输入法策略未生效 id=$targetDisplayId policy=$policy")
+        }
+    }
+
+    private fun usesLocalImeOnVirtualDisplay(): Boolean {
+        return Build.VERSION.SDK_INT >= ANDROID_17_SDK
     }
 
     private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int): Boolean {
@@ -1058,19 +1080,18 @@ class VirtualDisplayManager(private val context: Context) {
         )
 
         val isSingleFingerUp = sourceEvent.actionMasked == MotionEvent.ACTION_UP && pointerCount == 1
+        val delayUpForFocus = isSingleFingerUp && !usesLocalImeOnVirtualDisplay()
         inputExecutor.execute {
             try {
-                if (isSingleFingerUp) {
+                if (delayUpForFocus) {
                     // Wait briefly so the main display finishes its own ACTION_UP focus cycle;
                     // otherwise InputMethodManager rejects re-opening the IME on the virtual display.
                     Thread.sleep(45)
                 }
                 cachedSetDisplayIdMethod?.invoke(mapped, id)
-                // WAIT_FOR_FINISH so the virtual display can become top-focused before
-                // Amap handles ACTION_UP and calls showSoftInput.
-                val injectMode = if (isSingleFingerUp) INJECT_WAIT_FOR_FINISH else INJECT_ASYNC
+                val injectMode = if (delayUpForFocus) INJECT_WAIT_FOR_FINISH else INJECT_ASYNC
                 val injected = cachedInjectMethod?.invoke(cachedInputManager, mapped, injectMode)
-                if (isSingleFingerUp && injected == false) {
+                if (delayUpForFocus && injected == false) {
                     cachedInjectMethod?.invoke(cachedInputManager, mapped, INJECT_ASYNC)
                 }
             } catch (t: Throwable) {
@@ -1671,6 +1692,7 @@ class VirtualDisplayManager(private val context: Context) {
         private const val VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
         private const val ANDROID_16_SDK = 36
         private const val ANDROID_17_SDK = 37
+        private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
         private const val INJECT_ASYNC = 0
         private const val INJECT_WAIT_FOR_FINISH = 2

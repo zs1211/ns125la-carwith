@@ -746,16 +746,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Display 0 stays top-focused while MainActivity holds a focused window, so
-     * Amap on the virtual display is rejected by InputMethodManager.
+     * While the virtual display is active, MainActivity must not take window focus
+     * on display 0; otherwise physical taps on the preview steal top-display focus
+     * and IMMS client ownership from Amap on the virtual display.
      */
     private fun updateVirtualDisplayFocusPolicy() {
         val vdActive = castService?.isVirtualDisplayActive == true
         val releaseFocus = activityResumed && vdActive && focusOverlayCount == 0
+        val flag = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         if (releaseFocus) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            window.addFlags(flag)
         } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            window.clearFlags(flag)
         }
     }
 
