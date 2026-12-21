@@ -36,8 +36,8 @@ android {
         applicationId = "com.ns125la.carwith"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "0.3.28"
+        versionCode = 34
+        versionName = "0.3.29"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -149,4 +149,54 @@ class VirtualDisplayManagerTest {
             VirtualDisplayManager.parseCdmAssociationId(emptyOutput, "com.android.shell", "02:00:4e:53:12:5a")
         )
     }
+
+    @Test
+    fun parseVirtualDisplayImeShowState_detectsStuckCancelAndInputShown() {
+        val sample = """
+              #43715 TYPE_SHOW - STATUS_FAIL - com.autonavi.minimap:7087e80e (5ms):
+                startTime=2026-12-21 20:40:59.457 (timestamp=521817428) ORIGIN_CLIENT
+                reason=SHOW_SOFT_INPUT PHASE_SERVER_SET_REMOTE_TARGET_IME_VISIBILITY
+                userId=0 displayId=106
+            --
+              #43720 TYPE_SHOW - STATUS_CANCEL - com.autonavi.minimap:cfe10f07 (2ms):
+                startTime=2026-12-21 20:41:01.816 (timestamp=521819787) ORIGIN_CLIENT
+                reason=SHOW_SOFT_INPUT PHASE_SERVER_ALREADY_VISIBLE
+                userId=0 displayId=106
+            --
+              #43724 TYPE_SHOW - STATUS_FAIL - com.ns125la.carwith:ed80b991 (0ms):
+                startTime=2026-12-21 20:41:03.179 (timestamp=521821150) ORIGIN_CLIENT
+                reason=SHOW_SOFT_INPUT PHASE_CLIENT_VIEW_SERVED
+                userId=0 displayId=0
+            --
+              #43725 TYPE_SHOW - STATUS_CANCEL - system_server:abc12345 (1ms):
+                startTime=2026-12-21 20:41:04.000 (timestamp=521821971) ORIGIN_SERVER
+                reason=CONTROLS_CHANGED PHASE_SERVER_SHOULD_HIDE
+                userId=0 displayId=106
+            --
+              mInputShown=false
+        """.trimIndent()
+
+        val state = VirtualDisplayManager.parseVirtualDisplayImeShowState(sample, 106)!!
+        assertFalse(state.inputShown)
+        val req = state.latestShow!!
+        assertEquals(43720L, req.seq)
+        assertEquals(521819787L, req.timestampMs)
+        assertEquals("com.autonavi.minimap", req.packageName)
+        assertEquals("STATUS_CANCEL", req.status)
+        assertEquals("PHASE_SERVER_ALREADY_VISIBLE", req.phase)
+        assertTrue(req.isStuckFailure)
+        assertTrue(
+            VirtualDisplayManager.VirtualImeShowRequest(
+                seq = 1L,
+                timestampMs = 1L,
+                packageName = "com.autonavi.minimap",
+                status = "STATUS_CANCEL",
+                phase = "PHASE_CLIENT_REPORT_REQUESTED_VISIBLE_TYPES"
+            ).isStuckFailure
+        )
+
+        // Must not match displayId=10 against displayId=106.
+        val otherDisplay = VirtualDisplayManager.parseVirtualDisplayImeShowState(sample, 10)!!
+        assertNull(otherDisplay.latestShow)
+    }
 }

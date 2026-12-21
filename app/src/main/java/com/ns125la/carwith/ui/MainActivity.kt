@@ -18,8 +18,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.transition.TransitionManager
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
@@ -41,6 +43,7 @@ import com.ns125la.carwith.databinding.DialogVehicleActionsBinding
 import com.ns125la.carwith.display.VirtualDisplayManager
 import com.ns125la.carwith.service.CastingForegroundService
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -56,6 +59,14 @@ class MainActivity : AppCompatActivity() {
 
     private var downX = 0f
     private var downY = 0f
+    private var previewTapDownX = 0f
+    private var previewTapDownY = 0f
+    private var previewTapIsSingleFinger = false
+    private val imeProbeExecutor = Executors.newSingleThreadExecutor()
+    private var isResettingFallbackIme = false
+    private var lastHandledImeShowSeq: Long = -1L
+    private var lastFallbackRecoveryMs: Long = 0L
+    private var tapProbeToken: Long = 0L
     private var hasCheckedInitialShizuku = false
     private var activityResumed = false
     private var focusOverlayCount = 0
@@ -220,6 +231,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         activityResumed = false
+        isResettingFallbackIme = false
+        tapProbeToken++
         updateVirtualDisplayFocusPolicy()
         super.onPause()
     }
@@ -264,6 +277,124 @@ class MainActivity : AppCompatActivity() {
             svc.toggleOrientation()
             updateOrientationButton(svc.isPortraitMode)
         }
+    }
+
+    private fun syncVirtualImeBaseline() {
+        val svc = castService ?: return
+        if (!svc.isVirtualDisplayActive || !svc.isShizukuReady()) return
+        runCatching {
+            imeProbeExecutor.execute {
+                val latest = svc.queryVirtualDisplayImeShowState()?.latestShow ?: return@execute
+                runOnUiThread {
+                    if (latest.seq > lastHandledImeShowSeq) {
+                        lastHandledImeShowSeq = latest.seq
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * In DISPLAY_IME_POLICY_FALLBACK_DISPLAY mode, the system IME pops up natively on
+     * Display 0 and binds directly to Amap's EditText (no clipboard or proxy). On Android 17,
+     * AOSP b/421886264 can leave Amap's InsetsController stuck at requestedVisibleTypes=511
+     * after a failed RemoteInsetsControlTarget show, causing subsequent taps to be cancelled
+     * immediately at PHASE_CLIENT_REPORT_REQUESTED_VISIBLE_TYPES. When that happens, briefly
+     * pulse focus to Display 0 and back to reset Amap's 511 -> 503, then re-tap the same point.
+     */
+    private fun scheduleFallbackImeRecoveryCheck(tx: Float, ty: Float) {
+        val svc = castService ?: return
+        if (!activityResumed || !svc.isVirtualDisplayActive || !svc.isShizukuReady()) return
+        if (isResettingFallbackIme) return
+
+        val tapElapsedMs = SystemClock.elapsedRealtime()
+        val tapUptimeMs = SystemClock.uptimeMillis()
+        val token = ++tapProbeToken
+        for (delayMs in longArrayOf(280L, 560L)) {
+            binding.root.postDelayed({
+                if (token != tapProbeToken || !activityResumed || isResettingFallbackIme) {
+                    return@postDelayed
+                }
+                runCatching {
+                    imeProbeExecutor.execute {
+                        val state = svc.queryVirtualDisplayImeShowState() ?: return@execute
+                        runOnUiThread {
+                            if (token != tapProbeToken || !activityResumed || isResettingFallbackIme) {
+                                return@runOnUiThread
+                            }
+                            if (state.inputShown) {
+                                state.latestShow?.let {
+                                    if (it.seq > lastHandledImeShowSeq) {
+                                        lastHandledImeShowSeq = it.seq
+                                    }
+                                }
+                                tapProbeToken++
+                                return@runOnUiThread
+                            }
+                            val req = state.latestShow ?: return@runOnUiThread
+                            val recentByClock = req.timestampMs == 0L ||
+                                (req.timestampMs in (tapElapsedMs - 50L)..(tapElapsedMs + 3000L)) ||
+                                (req.timestampMs in (tapUptimeMs - 50L)..(tapUptimeMs + 3000L))
+                            if (req.seq > lastHandledImeShowSeq && recentByClock && req.isStuckFailure) {
+                                lastHandledImeShowSeq = req.seq
+                                tapProbeToken++
+                                recoverStuckFallbackIme(tx, ty, req)
+                            }
+                        }
+                    }
+                }
+            }, delayMs)
+        }
+    }
+
+    private fun recoverStuckFallbackIme(
+        tx: Float,
+        ty: Float,
+        req: VirtualDisplayManager.VirtualImeShowRequest
+    ) {
+        val svc = castService ?: return
+        if (!activityResumed || !svc.isVirtualDisplayActive || isResettingFallbackIme) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFallbackRecoveryMs < 1500L) return
+        lastFallbackRecoveryMs = now
+
+        Log.i(
+            "MainActivity",
+            "Recovering stuck fallback IME seq=${req.seq} status=${req.status} phase=${req.phase} tap=(${tx.toInt()},${ty.toInt()})"
+        )
+        isResettingFallbackIme = true
+        updateVirtualDisplayFocusPolicy()
+        val mainTaskId = taskId
+        runCatching {
+            imeProbeExecutor.execute {
+                // Step 1: Switch virtual display to HIDE to detach its stuck
+                // ImeInsetsSourceProvider.mPendingControlTarget from Display 0's
+                // RemoteInsetsControlTarget, then focus MainActivity on Display 0
+                // so both Display 0's mImeControlTarget (-> WindowState) and Amap's
+                // client InsetsController (511 -> 503) reset cleanly.
+                svc.setVirtualDisplayImePolicyHide()
+                svc.focusDisplaySync(0, mainTaskId)
+            }
+        }
+
+        binding.root.postDelayed({
+            isResettingFallbackIme = false
+            updateVirtualDisplayFocusPolicy()
+            if (!activityResumed || !svc.isVirtualDisplayActive) return@postDelayed
+            runCatching {
+                imeProbeExecutor.execute {
+                    // Step 2: Re-enable FALLBACK_DISPLAY and return focus to the
+                    // virtual display before re-tapping the search input.
+                    svc.setVirtualDisplayImePolicyFallback()
+                    svc.focusVirtualDisplaySync()
+                }
+            }
+            binding.root.postDelayed({
+                if (!activityResumed || !svc.isVirtualDisplayActive) return@postDelayed
+                svc.injectTap(tx, ty)
+                binding.root.postDelayed({ syncVirtualImeBaseline() }, 180L)
+            }, 120L)
+        }, 120L)
     }
 
     private fun showVehicleActionsSheet() {
@@ -442,6 +573,38 @@ class MainActivity : AppCompatActivity() {
             if (!svc.isVirtualDisplayActive) return@setOnTouchListener false
             val vw = v.width.toFloat().coerceAtLeast(1f)
             val vh = v.height.toFloat().coerceAtLeast(1f)
+
+            val tapSlopPx = 28f * resources.displayMetrics.density
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    previewTapDownX = event.x
+                    previewTapDownY = event.y
+                    previewTapIsSingleFinger = event.pointerCount == 1
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    previewTapIsSingleFinger = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (previewTapIsSingleFinger &&
+                        hypot(event.x - previewTapDownX, event.y - previewTapDownY) > tapSlopPx
+                    ) {
+                        previewTapIsSingleFinger = false
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (previewTapIsSingleFinger &&
+                        hypot(event.x - previewTapDownX, event.y - previewTapDownY) <= tapSlopPx
+                    ) {
+                        val tapTx = ((event.x / vw) * svc.currentWidth).coerceIn(0f, svc.currentWidth.toFloat())
+                        val tapTy = ((event.y / vh) * svc.currentHeight).coerceIn(0f, svc.currentHeight.toFloat())
+                        scheduleFallbackImeRecoveryCheck(tapTx, tapTy)
+                    }
+                    previewTapIsSingleFinger = false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    previewTapIsSingleFinger = false
+                }
+            }
 
             // Prefer real-time multi-touch injection (supports pinch-to-zoom & smooth drag)
             if (svc.injectMotionEvent(event, vw, vh)) {
@@ -743,6 +906,9 @@ class MainActivity : AppCompatActivity() {
         val active = castService?.isVirtualDisplayActive == true
         binding.layoutPreviewPlaceholder.visibility = if (active) View.GONE else View.VISIBLE
         updateVirtualDisplayFocusPolicy()
+        if (active) {
+            syncVirtualImeBaseline()
+        }
     }
 
     /**
@@ -752,7 +918,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun updateVirtualDisplayFocusPolicy() {
         val vdActive = castService?.isVirtualDisplayActive == true
-        val releaseFocus = activityResumed && vdActive && focusOverlayCount == 0
+        val releaseFocus = activityResumed && vdActive && focusOverlayCount == 0 && !isResettingFallbackIme
         val flag = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         if (releaseFocus) {
             window.addFlags(flag)
@@ -761,12 +927,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun holdFocusForOverlay(dialog: Dialog) {
+    private fun holdFocusForOverlay(dialog: Dialog, onDismiss: (() -> Unit)? = null) {
         focusOverlayCount += 1
         updateVirtualDisplayFocusPolicy()
         dialog.setOnDismissListener {
             focusOverlayCount = (focusOverlayCount - 1).coerceAtLeast(0)
             updateVirtualDisplayFocusPolicy()
+            onDismiss?.invoke()
         }
     }
 
@@ -862,6 +1029,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopBreathingLight()
+        tapProbeToken++
+        isResettingFallbackIme = false
+        imeProbeExecutor.shutdownNow()
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
         val svc = castService
         val shouldStopIdleService = isFinishing && (

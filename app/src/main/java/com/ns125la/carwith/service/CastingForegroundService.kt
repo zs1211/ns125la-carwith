@@ -1073,6 +1073,40 @@ class CastingForegroundService : Service() {
         Thread { displayManager.injectBackKey() }.start()
     }
 
+    fun queryVirtualDisplayImeShowState(): VirtualDisplayManager.VirtualImeShowState? {
+        return displayManager.queryVirtualDisplayImeShowState()
+    }
+
+    fun setVirtualDisplayImePolicyHide(): Boolean {
+        return displayManager.setImePolicyHide()
+    }
+
+    fun setVirtualDisplayImePolicyFallback(): Boolean {
+        return displayManager.setImePolicyFallback()
+    }
+
+    fun focusDisplaySync(targetDisplayId: Int, taskId: Int = -1) {
+        displayManager.focusDisplay(targetDisplayId, taskId)
+    }
+
+    fun focusVirtualDisplaySync() {
+        val id = displayManager.displayId
+        if (id > 0) {
+            displayManager.focusDisplay(id)
+        }
+    }
+
+    fun focusDisplay(targetDisplayId: Int, taskId: Int = -1) {
+        Thread { displayManager.focusDisplay(targetDisplayId, taskId) }.start()
+    }
+
+    fun focusVirtualDisplay() {
+        val id = displayManager.displayId
+        if (id > 0) {
+            Thread { displayManager.focusDisplay(id) }.start()
+        }
+    }
+
     fun getActiveNavApp(): NavApp = NavApp.resolveActive(this, appPrefs.navAppPackage)
 
     fun setNavApp(app: NavApp) {

@@ -8,9 +8,12 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
 import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -477,19 +480,11 @@ class VirtualDisplayManager(private val context: Context) {
             }
 
             val cb = newCallback()
-            // Android 17+ uses DISPLAY_IME_POLICY_LOCAL on the virtual display to bypass
-            // AOSP b/421886264 on Display 0's RemoteInsetsControlTarget. Third-party IME
-            // processes (e.g. SogouIME) resolve the display via DisplayManager.getDisplay(id)
-            // in WindowProviderService; without VIRTUAL_DISPLAY_FLAG_PUBLIC they get null,
-            // fall back to DEFAULT_DISPLAY, and SoftInputWindow.show() fails with a mismatched
-            // window token. Keep OWN_CONTENT_ONLY so the display never mirrors Display 0;
-            // VirtualDevice still keeps its own DisplayGroup > 0 and ALWAYS_UNLOCKED.
             val vdmFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                 VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
                 VIRTUAL_DISPLAY_FLAG_TRUSTED or
                 VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
-                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP or
-                if (usesLocalImeOnVirtualDisplay()) DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC else 0
+                VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP
             val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
             val builder = builderClass.getConstructor(
                 String::class.java,
@@ -985,23 +980,25 @@ class VirtualDisplayManager(private val context: Context) {
     }
 
     private fun applyFallbackImePolicy(targetDisplayId: Int) {
-        // Android 17 (API 37) has an AOSP bug (DisplayContent.setImeInputTarget, b/421886264)
-        // where DISPLAY_IME_POLICY_FALLBACK_DISPLAY resets display 0's RemoteInsetsControlTarget
-        // visibility to false right after startInputUncheckedLocked, immediately aborting the
-        // second and subsequent IME shows. Hosting IME locally on the trusted virtual display
-        // avoids the broken cross-display RemoteInsetsControlTarget path completely.
-        val policy = if (usesLocalImeOnVirtualDisplay()) {
-            DISPLAY_IME_POLICY_LOCAL
-        } else {
-            DISPLAY_IME_POLICY_FALLBACK_DISPLAY
-        }
-        if (!setDisplayImePolicy(targetDisplayId, policy)) {
-            onLog?.invoke("虚拟屏输入法策略未生效 id=$targetDisplayId policy=$policy")
+        // Use DISPLAY_IME_POLICY_FALLBACK_DISPLAY so the system IME (e.g. SogouIME) pops up
+        // natively on the phone's main display (Display 0) while keeping its InputConnection
+        // bound directly to the virtual display's EditText (no clipboard or proxy view),
+        // and keeping the dashboard cast completely free of keyboard chrome.
+        if (!setDisplayImePolicy(targetDisplayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)) {
+            onLog?.invoke("虚拟屏主屏兜底输入法策略未生效 id=$targetDisplayId")
         }
     }
 
-    private fun usesLocalImeOnVirtualDisplay(): Boolean {
-        return Build.VERSION.SDK_INT >= ANDROID_17_SDK
+    fun setImePolicyHide(): Boolean {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady()) return false
+        return setDisplayImePolicy(id, DISPLAY_IME_POLICY_HIDE)
+    }
+
+    fun setImePolicyFallback(): Boolean {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady()) return false
+        return setDisplayImePolicy(id, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)
     }
 
     private fun setDisplayImePolicy(targetDisplayId: Int, policy: Int): Boolean {
@@ -1079,21 +1076,10 @@ class VirtualDisplayManager(private val context: Context) {
             0
         )
 
-        val isSingleFingerUp = sourceEvent.actionMasked == MotionEvent.ACTION_UP && pointerCount == 1
-        val delayUpForFocus = isSingleFingerUp && !usesLocalImeOnVirtualDisplay()
         inputExecutor.execute {
             try {
-                if (delayUpForFocus) {
-                    // Wait briefly so the main display finishes its own ACTION_UP focus cycle;
-                    // otherwise InputMethodManager rejects re-opening the IME on the virtual display.
-                    Thread.sleep(45)
-                }
                 cachedSetDisplayIdMethod?.invoke(mapped, id)
-                val injectMode = if (delayUpForFocus) INJECT_WAIT_FOR_FINISH else INJECT_ASYNC
-                val injected = cachedInjectMethod?.invoke(cachedInputManager, mapped, injectMode)
-                if (delayUpForFocus && injected == false) {
-                    cachedInjectMethod?.invoke(cachedInputManager, mapped, INJECT_ASYNC)
-                }
+                cachedInjectMethod?.invoke(cachedInputManager, mapped, INJECT_ASYNC)
             } catch (t: Throwable) {
                 Log.w("VirtualDisplay", "Direct injectInputEvent failed", t)
                 directInputUnavailable = true
@@ -1102,6 +1088,70 @@ class VirtualDisplayManager(private val context: Context) {
             }
         }
         return true
+    }
+
+    /**
+     * Promotes [targetDisplayId] (and optionally [taskId]) to the system's top-focused display
+     * via Shizuku IActivityTaskManager so InputMethodManager recognizes windows on that display
+     * as the active served client without requiring an extra manual tap.
+     */
+    fun focusDisplay(targetDisplayId: Int, taskId: Int = -1): Boolean {
+        if (targetDisplayId < 0 || !isShizukuReady()) return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+            }
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "activity_task") as? IBinder ?: return false
+            val wrapped = ShizukuBinderWrapper(rawBinder)
+            val stubClass = Class.forName("android.app.IActivityTaskManager\$Stub")
+            val atm = stubClass.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
+                ?: return false
+
+            var succeeded = false
+            if (taskId > 0) {
+                val setFocusedTask = atm.javaClass.methods.firstOrNull { m ->
+                    m.name == "setFocusedTask" && m.parameterTypes.size == 1 &&
+                        m.parameterTypes[0] == Int::class.javaPrimitiveType
+                }
+                if (setFocusedTask != null) {
+                    runCatching {
+                        setFocusedTask.invoke(atm, taskId)
+                        succeeded = true
+                    }
+                }
+            }
+            val focusTopTask = atm.javaClass.methods.firstOrNull { m ->
+                m.name == "focusTopTask" && m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType
+            }
+            if (focusTopTask != null) {
+                runCatching {
+                    focusTopTask.invoke(atm, targetDisplayId)
+                    succeeded = true
+                }
+            }
+            succeeded
+        } catch (t: Throwable) {
+            Log.w("VirtualDisplay", "focusDisplay($targetDisplayId, task=$taskId) failed", t)
+            false
+        }
+    }
+
+    /**
+     * Queries whether the system IME is currently shown plus the latest client-originated
+     * TYPE_SHOW entry on our VirtualDisplay from `dumpsys input_method`, so MainActivity can
+     * detect Android 17's b/421886264 stuck-511 cancellation and pulse focus to recover it.
+     */
+    fun queryVirtualDisplayImeShowState(): VirtualImeShowState? {
+        val id = displayId
+        if (id <= 0 || !isShizukuReady()) return null
+        val raw = runShizukuCmdWithOutput(
+            arrayOf("sh", "-c", "dumpsys input_method | grep -E -A 3 'TYPE_SHOW|mInputShown='")
+        )
+        if (raw.isBlank()) return null
+        return parseVirtualDisplayImeShowState(raw, id)
     }
 
     private fun ensureDirectInputReady(): Boolean {
@@ -1124,7 +1174,7 @@ class VirtualDisplayManager(private val context: Context) {
                 InputEvent::class.java,
                 Int::class.javaPrimitiveType
             )
-            val setDisplayId = MotionEvent::class.java.getMethod(
+            val setDisplayId = InputEvent::class.java.getMethod(
                 "setDisplayId",
                 Int::class.javaPrimitiveType
             )
@@ -1163,6 +1213,28 @@ class VirtualDisplayManager(private val context: Context) {
         if (id <= 0 || !isShizukuReady()) return
         runShizukuCmd(arrayOf("input", "-d", id.toString(), "keyevent", "4"))
     }
+
+    data class VirtualImeShowRequest(
+        val seq: Long,
+        val timestampMs: Long,
+        val packageName: String,
+        val status: String,
+        val phase: String
+    ) {
+        val isStuckFailure: Boolean
+            get() = status == "STATUS_FAIL" || (
+                status == "STATUS_CANCEL" && (
+                    phase == "PHASE_CLIENT_REPORT_REQUESTED_VISIBLE_TYPES" ||
+                        phase == "PHASE_SERVER_ALREADY_VISIBLE" ||
+                        phase == "PHASE_SHELL_ANIMATION_RUNNING"
+                    )
+                )
+    }
+
+    data class VirtualImeShowState(
+        val inputShown: Boolean,
+        val latestShow: VirtualImeShowRequest?
+    )
 
     data class ScreenOffDiagResult(
         val passed: Boolean,
@@ -1611,6 +1683,65 @@ class VirtualDisplayManager(private val context: Context) {
             }
         }
 
+        internal fun parseVirtualDisplayImeShowState(
+            raw: String,
+            targetDisplayId: Int
+        ): VirtualImeShowState? {
+            if (targetDisplayId <= 0 || raw.isBlank()) return null
+            val inputShown = Regex("mInputShown=(true|false)")
+                .findAll(raw)
+                .lastOrNull()
+                ?.groupValues
+                ?.getOrNull(1) == "true"
+
+            val headerRegex = Regex("#(\\d+)\\s+TYPE_SHOW\\s+-\\s+(STATUS_[A-Z_]+)\\s+-\\s+([^:\\s]+):")
+            val timestampRegex = Regex("timestamp=(\\d+)")
+            val phaseRegex = Regex("\\b(PHASE_[A-Z0-9_]+)\\b")
+            val displayRegex = Regex("\\bdisplayId=$targetDisplayId\\b")
+
+            val lines = raw.lines()
+            var best: VirtualImeShowRequest? = null
+            var idx = 0
+            while (idx < lines.size) {
+                val header = headerRegex.find(lines[idx])
+                if (header != null) {
+                    val seq = header.groupValues[1].toLongOrNull()
+                    val status = header.groupValues[2]
+                    val pkg = header.groupValues[3]
+                    val blockEnd = minOf(lines.size, idx + 5)
+                    val blockLines = mutableListOf(lines[idx])
+                    var nextIdx = idx + 1
+                    while (nextIdx < blockEnd) {
+                        val line = lines[nextIdx]
+                        if (line.trim() == "--" || headerRegex.containsMatchIn(line)) break
+                        blockLines += line
+                        nextIdx++
+                    }
+                    val block = blockLines.joinToString("\n")
+                    if (seq != null &&
+                        block.contains("ORIGIN_CLIENT") &&
+                        displayRegex.containsMatchIn(block)
+                    ) {
+                        val ts = timestampRegex.find(block)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                        val phase = phaseRegex.find(block)?.groupValues?.getOrNull(1).orEmpty()
+                        if (best == null || seq > best.seq) {
+                            best = VirtualImeShowRequest(
+                                seq = seq,
+                                timestampMs = ts,
+                                packageName = pkg,
+                                status = status,
+                                phase = phase
+                            )
+                        }
+                    }
+                    idx = nextIdx
+                } else {
+                    idx++
+                }
+            }
+            return VirtualImeShowState(inputShown = inputShown, latestShow = best)
+        }
+
         internal fun parseActualDisplayFlags(id: Int, raw: String): ActualDisplayFlags? {
             val vdLines = raw.lines().filter { it.contains("NS125LA-CastDisplay") }
             if (vdLines.isEmpty()) return null
@@ -1692,8 +1823,8 @@ class VirtualDisplayManager(private val context: Context) {
         private const val VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
         private const val ANDROID_16_SDK = 36
         private const val ANDROID_17_SDK = 37
-        private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+        private const val DISPLAY_IME_POLICY_HIDE = 2
         private const val INJECT_ASYNC = 0
         private const val INJECT_WAIT_FOR_FINISH = 2
     }
